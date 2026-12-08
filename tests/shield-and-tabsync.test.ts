@@ -3,7 +3,18 @@ import {
   BroadcastChannelTabSync,
   MemoryTabSyncBus,
   createAuthSessionShield,
+  type TabSyncMessage,
 } from '../src/index.js';
+
+function createTestJwt(expSeconds: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString(
+    'base64url',
+  );
+  const payload = Buffer.from(
+    JSON.stringify({ sub: 'user-1', exp: expSeconds }),
+  ).toString('base64url');
+  return `${header}.${payload}.sig`;
+}
 
 describe('AuthSessionShield & TabSync', () => {
   it('deduplicates 10-way concurrent 401 responses into a single refreshSession invocation', async () => {
@@ -293,5 +304,235 @@ describe('AuthSessionShield & TabSync', () => {
     expect(shield.getSnapshot().status).toBe('expired');
     expect(shield.getSnapshot().reason).toBe('idle_timeout');
     shield.destroy();
+  });
+
+  it('auto-extracts expiresAt from JWT accessToken across initialSession, setSession, and refreshSession', async () => {
+    const clock = 1_700_000_000_000; // 1_700_000_000 s
+    const initialJwt = createTestJwt(1_700_000_120);
+    const updatedJwt = createTestJwt(1_700_000_300);
+    const refreshedJwt = createTestJwt(1_700_000_600);
+
+    const shield = createAuthSessionShield({
+      now: () => clock,
+      autoExtractJwtExpiry: true,
+      initialSession: { accessToken: initialJwt },
+      refreshSession: async () => ({ accessToken: refreshedJwt }),
+    });
+
+    expect(shield.getSnapshot().expiresAt).toBe(1_700_000_120_000);
+    expect(shield.getSnapshot().status).toBe('authenticated');
+
+    // Does not overwrite explicit expiresAt when provided
+    const explicitSnap = shield.setSession({
+      accessToken: updatedJwt,
+      expiresAt: clock + 45_000,
+    });
+    expect(explicitSnap.expiresAt).toBe(clock + 45_000);
+
+    // Extracts automatically when expiresAt is omitted
+    const autoSnap = shield.setSession({ accessToken: updatedJwt });
+    expect(autoSnap.expiresAt).toBe(1_700_000_300_000);
+
+    // Extracts automatically from refreshSession result
+    const refreshedSnap = await shield.refresh();
+    expect(refreshedSnap.expiresAt).toBe(1_700_000_600_000);
+    shield.destroy();
+  });
+
+  it('handles opaque or already-expired JWTs safely when autoExtractJwtExpiry is enabled', () => {
+    const clock = 1_700_000_500_000;
+    const expiredJwt = createTestJwt(1_700_000_100);
+
+    const shield = createAuthSessionShield({
+      now: () => clock,
+      autoExtractJwtExpiry: true,
+    });
+
+    // Opaque token leaves expiresAt undefined without throwing
+    const opaqueSnap = shield.setSession({ accessToken: 'opaque-token-123' });
+    expect(opaqueSnap.status).toBe('authenticated');
+    expect(opaqueSnap.expiresAt).toBeUndefined();
+
+    // Already-expired JWT transitions immediately to expired
+    const expiredSnap = shield.setSession({ accessToken: expiredJwt });
+    expect(expiredSnap.status).toBe('expired');
+    expect(expiredSnap.reason).toBe('token_expired');
+    shield.destroy();
+  });
+
+  it('propagates cross-tab activity heartbeat on touch() to prevent false idle timeout in peer tabs', () => {
+    let clock = 10_000;
+    const bus = new MemoryTabSyncBus();
+
+    const tabA = createAuthSessionShield({
+      tabId: 'tab-a',
+      now: () => clock,
+      idleTimeoutMs: 60_000,
+      tabSync: bus.createTransport('tab-a'),
+      initialSession: {
+        accessToken: 'tok-heartbeat',
+        expiresAt: clock + 600_000,
+      },
+    });
+    const tabB = createAuthSessionShield({
+      tabId: 'tab-b',
+      now: () => clock,
+      idleTimeoutMs: 60_000,
+      tabSync: bus.createTransport('tab-b'),
+      initialSession: {
+        accessToken: 'tok-heartbeat',
+        expiresAt: clock + 600_000,
+      },
+    });
+
+    // User interacts in Tab A at +45s; Tab B receives the heartbeat
+    clock += 45_000; // 55_000
+    tabA.touch();
+    expect(tabB.getSnapshot().lastActivityAt).toBe(55_000);
+    expect(tabB.getSnapshot().status).toBe('authenticated');
+
+    // Another +30s (85_000 total: 75s since t=10_000, but only 30s since Tab A heartbeat)
+    clock += 30_000;
+    expect(tabB.getSnapshot().status).toBe('authenticated');
+
+    // +35s more without any tab activity -> both expire due to idle_timeout
+    clock += 35_000;
+    expect(tabA.getSnapshot().status).toBe('expired');
+    expect(tabB.getSnapshot().status).toBe('expired');
+
+    tabA.destroy();
+    tabB.destroy();
+    bus.clear();
+  });
+
+  it('propagates cross-tab activity heartbeat during fetchWithSession()', async () => {
+    let clock = 20_000;
+    const bus = new MemoryTabSyncBus();
+
+    const tabA = createAuthSessionShield({
+      tabId: 'tab-a',
+      now: () => clock,
+      idleTimeoutMs: 60_000,
+      tabSync: bus.createTransport('tab-a'),
+      initialSession: { accessToken: 'tok-fetch', expiresAt: clock + 300_000 },
+      fetch: async () => new Response('ok', { status: 200 }),
+    });
+    const tabB = createAuthSessionShield({
+      tabId: 'tab-b',
+      now: () => clock,
+      idleTimeoutMs: 60_000,
+      tabSync: bus.createTransport('tab-b'),
+      initialSession: { accessToken: 'tok-fetch', expiresAt: clock + 300_000 },
+    });
+
+    clock += 40_000; // 60_000
+    const res = await tabA.fetchWithSession('https://api.example.test/ping');
+    expect(res.status).toBe(200);
+    expect(tabB.getSnapshot().lastActivityAt).toBe(60_000);
+
+    tabA.destroy();
+    tabB.destroy();
+    bus.clear();
+  });
+
+  it('respects activityHeartbeatThrottleMs and periodic heartbeatIntervalMs with cleanup on destroy()', () => {
+    vi.useFakeTimers();
+    try {
+      let clock = 100_000;
+      const sentMessages: TabSyncMessage[] = [];
+      const bus = new MemoryTabSyncBus();
+      const observerTransport = bus.createTransport('observer');
+      observerTransport.subscribe((msg) => sentMessages.push(msg));
+
+      const tabA = createAuthSessionShield({
+        tabId: 'tab-a',
+        now: () => clock,
+        tabSync: bus.createTransport('tab-a'),
+        activityHeartbeatThrottleMs: 10_000,
+        heartbeatIntervalMs: 15_000,
+        initialSession: { accessToken: 'tok-hb', expiresAt: clock + 600_000 },
+      });
+
+      // First touch sends ACTIVITY
+      clock += 2_000; // 102_000
+      tabA.touch();
+      expect(sentMessages.filter((m) => m.type === 'ACTIVITY')).toHaveLength(1);
+
+      // Second touch within 10_000ms throttle window is suppressed
+      clock += 3_000; // 105_000
+      tabA.touch();
+      expect(sentMessages.filter((m) => m.type === 'ACTIVITY')).toHaveLength(1);
+
+      // Periodic heartbeat interval fires after 15_000ms and broadcasts latest lastActivityAt
+      clock += 15_000; // 120_000
+      vi.advanceTimersByTime(15_000);
+      const heartbeats = sentMessages.filter((m) => m.type === 'ACTIVITY');
+      expect(heartbeats).toHaveLength(2);
+      expect(heartbeats[1]).toMatchObject({
+        type: 'ACTIVITY',
+        lastActivityAt: 105_000,
+      });
+
+      // Destroy stops periodic heartbeat interval
+      tabA.destroy();
+      vi.advanceTimersByTime(30_000);
+      expect(sentMessages.filter((m) => m.type === 'ACTIVITY')).toHaveLength(2);
+
+      observerTransport.close?.();
+      bus.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates structured logout reasons and lastLogoutReason across tabs', async () => {
+    const bus = new MemoryTabSyncBus();
+    const onLogoutA = vi.fn();
+    const onLogoutB = vi.fn();
+
+    const tabA = createAuthSessionShield({
+      tabId: 'tab-a',
+      tabSync: bus.createTransport('tab-a'),
+      onLogout: onLogoutA,
+      initialSession: { accessToken: 'tok-1', expiresAt: Date.now() + 120_000 },
+    });
+    const tabB = createAuthSessionShield({
+      tabId: 'tab-b',
+      tabSync: bus.createTransport('tab-b'),
+      onLogout: onLogoutB,
+      initialSession: { accessToken: 'tok-1', expiresAt: Date.now() + 120_000 },
+    });
+
+    await tabA.logout('revoked');
+    expect(tabA.getSnapshot().status).toBe('anonymous');
+    expect(tabA.getSnapshot().reason).toBe('revoked');
+    expect(tabA.getSnapshot().lastLogoutReason).toBe('revoked');
+    expect(tabB.getSnapshot().status).toBe('anonymous');
+    expect(tabB.getSnapshot().reason).toBe('revoked');
+    expect(tabB.getSnapshot().lastLogoutReason).toBe('revoked');
+    expect(onLogoutA).toHaveBeenCalledWith('revoked');
+    expect(onLogoutB).toHaveBeenCalledWith('revoked');
+
+    // Re-authenticating preserves historical lastLogoutReason while clearing current reason
+    tabA.setSession({ accessToken: 'tok-2', expiresAt: Date.now() + 120_000 });
+    expect(tabB.getSnapshot().status).toBe('authenticated');
+    expect(tabB.getSnapshot().reason).toBeUndefined();
+    expect(tabB.getSnapshot().lastLogoutReason).toBe('revoked');
+
+    // Default logout reason is 'user', plus 'idle' and 'expired'
+    await tabB.logout();
+    expect(tabA.getSnapshot().lastLogoutReason).toBe('user');
+
+    tabA.setSession({ accessToken: 'tok-3', expiresAt: Date.now() + 120_000 });
+    await tabA.logout('idle');
+    expect(tabB.getSnapshot().lastLogoutReason).toBe('idle');
+
+    tabA.setSession({ accessToken: 'tok-4', expiresAt: Date.now() + 120_000 });
+    await tabA.logout('expired');
+    expect(tabB.getSnapshot().lastLogoutReason).toBe('expired');
+
+    tabA.destroy();
+    tabB.destroy();
+    bus.clear();
   });
 });

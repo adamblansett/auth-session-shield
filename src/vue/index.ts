@@ -13,6 +13,7 @@ import {
 } from 'vue';
 import type {
   AuthSessionShield,
+  LogoutReason,
   SessionData,
   SessionSnapshot,
   SessionStatus,
@@ -36,9 +37,10 @@ export interface UseAuthSessionResult<TUser = Record<string, unknown>> {
   user: ComputedRef<TUser | undefined>;
   lastActivityAt: ComputedRef<number>;
   reason: ComputedRef<string | undefined>;
+  lastLogoutReason: ComputedRef<LogoutReason | undefined>;
   shield: AuthSessionShield<TUser>;
   refresh: () => Promise<SessionSnapshot<TUser>>;
-  logout: (reason?: string) => Promise<void>;
+  logout: (reason?: LogoutReason) => Promise<void>;
   touch: () => SessionSnapshot<TUser>;
   setSession: (session: SessionData<TUser>) => SessionSnapshot<TUser>;
   fetchWithSession: (
@@ -76,6 +78,7 @@ export function useAuthSession<
     user: computed(() => state.value.user),
     lastActivityAt: computed(() => state.value.lastActivityAt),
     reason: computed(() => state.value.reason),
+    lastLogoutReason: computed(() => state.value.lastLogoutReason),
     shield,
     refresh: shield.refresh,
     logout: shield.logout,

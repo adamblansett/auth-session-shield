@@ -5,6 +5,13 @@ export type SessionStatus =
   | 'refreshing'
   | 'expired';
 
+export type LogoutReason =
+  | 'user'
+  | 'idle'
+  | 'revoked'
+  | 'expired'
+  | (string & {});
+
 export interface SessionData<TUser = Record<string, unknown>> {
   accessToken?: string;
   expiresAt?: number;
@@ -19,6 +26,7 @@ export interface SessionSnapshot<TUser = Record<string, unknown>> {
   readonly user?: TUser;
   readonly lastActivityAt: number;
   readonly reason?: string;
+  readonly lastLogoutReason?: LogoutReason;
 }
 
 export type SessionListener<TUser = Record<string, unknown>> = (
@@ -53,6 +61,7 @@ function createSnapshot<TUser>(
   lastActivityAt: number,
   data: SessionData<TUser>,
   reason?: string,
+  lastLogoutReason?: LogoutReason,
 ): SessionSnapshot<TUser> {
   const snapshot: SessionSnapshot<TUser> = {
     status,
@@ -62,6 +71,7 @@ function createSnapshot<TUser>(
     ...(data.expiresAt !== undefined ? { expiresAt: data.expiresAt } : {}),
     ...(data.user !== undefined ? { user: data.user } : {}),
     ...(reason !== undefined ? { reason } : {}),
+    ...(lastLogoutReason !== undefined ? { lastLogoutReason } : {}),
   };
   return Object.freeze(snapshot);
 }
@@ -76,6 +86,7 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
   private data: SessionData<TUser> = {};
   private lastActivityAt: number;
   private reason: string | undefined;
+  private lastLogoutReason: LogoutReason | undefined;
   private cachedSnapshot: SessionSnapshot<TUser>;
 
   constructor(options: SessionStateMachineOptions<TUser> = {}) {
@@ -96,6 +107,7 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
       this.lastActivityAt,
       this.data,
       this.reason,
+      this.lastLogoutReason,
     );
   }
 
@@ -151,13 +163,18 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
     return this.commitAndNotify();
   }
 
-  logout(reason = 'logout'): SessionSnapshot<TUser> {
-    if (this.status === 'anonymous' && this.reason === reason) {
+  logout(reason: LogoutReason = 'user'): SessionSnapshot<TUser> {
+    if (
+      this.status === 'anonymous' &&
+      this.reason === reason &&
+      this.lastLogoutReason === reason
+    ) {
       return this.cachedSnapshot;
     }
     this.status = 'anonymous';
     this.data = {};
     this.reason = reason;
+    this.lastLogoutReason = reason;
     return this.commitAndNotify();
   }
 
@@ -178,6 +195,27 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
     }
 
     this.lastActivityAt = currentTime;
+    return this.commitAndNotify();
+  }
+
+  /**
+   * Applies an activity timestamp received from a peer tab heartbeat.
+   * Never revives an already `anonymous` or `expired` session and never moves
+   * `lastActivityAt` backwards.
+   */
+  syncActivity(activityAtMs: number): SessionSnapshot<TUser> {
+    if (!Number.isFinite(activityAtMs)) {
+      return this.cachedSnapshot;
+    }
+    if (this.status === 'anonymous' || this.status === 'expired') {
+      return this.cachedSnapshot;
+    }
+
+    if (activityAtMs > this.lastActivityAt) {
+      this.lastActivityAt = activityAtMs;
+    }
+
+    this.evaluate(this.now());
     return this.commitAndNotify();
   }
 
@@ -260,6 +298,7 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
       this.lastActivityAt,
       this.data,
       this.reason,
+      this.lastLogoutReason,
     );
 
     const prev = this.cachedSnapshot;
@@ -269,7 +308,8 @@ export class SessionStateMachine<TUser = Record<string, unknown>> {
       prev.expiresAt !== nextSnapshot.expiresAt ||
       prev.user !== nextSnapshot.user ||
       prev.lastActivityAt !== nextSnapshot.lastActivityAt ||
-      prev.reason !== nextSnapshot.reason;
+      prev.reason !== nextSnapshot.reason ||
+      prev.lastLogoutReason !== nextSnapshot.lastLogoutReason;
 
     if (!changed) {
       return prev;

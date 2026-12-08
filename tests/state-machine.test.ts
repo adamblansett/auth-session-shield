@@ -54,6 +54,7 @@ describe('SessionStateMachine', () => {
     const loggedOut = machine.logout('user_signed_out');
     expect(loggedOut.status).toBe('anonymous');
     expect(loggedOut.reason).toBe('user_signed_out');
+    expect(loggedOut.lastLogoutReason).toBe('user_signed_out');
 
     expect(seenStatuses).toEqual([
       'authenticated',
@@ -64,6 +65,38 @@ describe('SessionStateMachine', () => {
       'expired',
       'anonymous',
     ]);
+  });
+
+  it('applies syncActivity without reviving expired or anonymous sessions', () => {
+    let clock = 10_000;
+    const machine = createSessionStateMachine({
+      now: () => clock,
+      idleTimeoutMs: 60_000,
+    });
+
+    // Anonymous session ignores remote activity
+    expect(machine.syncActivity(20_000).status).toBe('anonymous');
+
+    machine.setSession({
+      accessToken: 'tok-sync',
+      expiresAt: clock + 500_000,
+    });
+
+    clock += 45_000; // 55_000
+    const synced = machine.syncActivity(50_000);
+    expect(synced.status).toBe('authenticated');
+    expect(synced.lastActivityAt).toBe(50_000);
+
+    // Older activity timestamp does not move lastActivityAt backwards
+    const older = machine.syncActivity(30_000);
+    expect(older.lastActivityAt).toBe(50_000);
+
+    // Advance past idleTimeoutMs from 50_000 -> expires and cannot be revived
+    clock = 120_000;
+    expect(machine.getSnapshot().status).toBe('expired');
+    const revived = machine.syncActivity(119_000);
+    expect(revived.status).toBe('expired');
+    expect(revived.lastActivityAt).toBe(50_000);
   });
 
   it('expires session after idleTimeoutMs and prevents touch() from reviving an idle-expired session', () => {

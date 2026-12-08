@@ -1,6 +1,13 @@
 export {
+  decodeJwtClaims,
+  getJwtExpiresAtMs,
+  isJwtExpired,
+} from './core/jwt.js';
+
+export {
   createSessionStateMachine,
   SessionStateMachine,
+  type LogoutReason,
   type SessionData,
   type SessionListener,
   type SessionSnapshot,

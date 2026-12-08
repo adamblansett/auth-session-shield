@@ -1,5 +1,7 @@
+import { getJwtExpiresAtMs } from './jwt.js';
 import {
   SessionStateMachine,
+  type LogoutReason,
   type SessionData,
   type SessionListener,
   type SessionSnapshot,
@@ -43,6 +45,8 @@ export interface AuthSessionShieldOptions<TUser = Record<string, unknown>> {
   initialSession?: SessionData<TUser>;
   /** Proactively refresh before sending `fetchWithSession` when status is `expiring`. Default: `true`. */
   proactiveRefresh?: boolean;
+  /** Automatically derive `expiresAt` from a JWT `accessToken`'s `exp` claim when `expiresAt` is omitted. Default: `false`. */
+  autoExtractJwtExpiry?: boolean;
   /** Cross-tab sync transport, or `true` to use BroadcastChannelTabSync. */
   tabSync?: TabSyncTransport<TUser> | boolean;
   /** Channel name when `tabSync: true`. */
@@ -53,10 +57,14 @@ export interface AuthSessionShieldOptions<TUser = Record<string, unknown>> {
   tabElectionDelayMs?: number;
   /** Maximum time (ms) a follower waits for a remote tab refresh before taking over. Default: `10_000`. */
   tabRefreshTimeoutMs?: number;
+  /** Minimum interval (ms) between outbound cross-tab activity heartbeat broadcasts from `touch()`. Default: `0`. */
+  activityHeartbeatThrottleMs?: number;
+  /** Optional periodic interval (ms) for broadcasting local `lastActivityAt` heartbeats across tabs. */
+  heartbeatIntervalMs?: number;
   /** Clock provider for deterministic testing. Default: `() => Date.now()`. */
   now?: () => number;
   /** Callback invoked during logout. */
-  onLogout?: (reason?: string) => void | Promise<void>;
+  onLogout?: (reason?: LogoutReason) => void | Promise<void>;
   /** Callback invoked when a background/401 refresh attempt fails. */
   onRefreshError?: (error: unknown) => void;
 }
@@ -72,7 +80,7 @@ export interface AuthSessionShield<TUser = Record<string, unknown>> {
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response>;
-  logout(reason?: string): Promise<void>;
+  logout(reason?: LogoutReason): Promise<void>;
   destroy(): void;
 }
 
@@ -146,15 +154,44 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
           ),
         );
   const proactiveRefresh = options.proactiveRefresh ?? true;
+  const autoExtractJwtExpiry = options.autoExtractJwtExpiry ?? false;
   const tabElectionDelayMs = Math.max(0, options.tabElectionDelayMs ?? 0);
   const tabRefreshTimeoutMs = Math.max(50, options.tabRefreshTimeoutMs ?? 10_000);
+  const activityHeartbeatThrottleMs = Math.max(
+    0,
+    options.activityHeartbeatThrottleMs ?? 0,
+  );
+  const heartbeatIntervalMs =
+    options.heartbeatIntervalMs !== undefined && options.heartbeatIntervalMs > 0
+      ? options.heartbeatIntervalMs
+      : undefined;
   const fetchImpl = options.fetch ?? globalThis.fetch;
+
+  const normalizeSession = (session: SessionData<TUser>): SessionData<TUser> => {
+    if (
+      !autoExtractJwtExpiry ||
+      session.expiresAt !== undefined ||
+      !session.accessToken
+    ) {
+      return session;
+    }
+    const expiresAt = getJwtExpiresAtMs(session.accessToken);
+    if (expiresAt === null) {
+      return session;
+    }
+    return {
+      ...session,
+      expiresAt,
+    };
+  };
 
   const machine = new SessionStateMachine<TUser>({
     expirySkewMs: options.expirySkewMs,
     idleTimeoutMs: options.idleTimeoutMs,
     now,
-    initialSession: options.initialSession,
+    initialSession: options.initialSession
+      ? normalizeSession(options.initialSession)
+      : undefined,
   });
 
   const ownsTransport = options.tabSync === true;
@@ -168,6 +205,8 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
   let inFlightRefresh: Promise<SessionSnapshot<TUser>> | undefined;
   let activeRemoteRefresh: RemotePendingRefresh<TUser> | undefined;
   let requestCounter = 0;
+  let lastHeartbeatSentAt: number | undefined;
+  let lastBroadcastedActivityAt = machine.getSnapshot(false).lastActivityAt;
   let destroyed = false;
 
   const clearRemoteRefresh = (error?: Error): void => {
@@ -191,14 +230,25 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
 
     switch (message.type) {
       case 'SESSION_UPDATED': {
-        machine.setSession(message.session);
+        machine.setSession(normalizeSession(message.session));
+        break;
+      }
+      case 'ACTIVITY': {
+        if (typeof message.lastActivityAt === 'number') {
+          machine.syncActivity(message.lastActivityAt);
+        }
         break;
       }
       case 'LOGOUT': {
+        const reason: LogoutReason = message.reason ?? 'user';
         clearRemoteRefresh(
           new AuthSessionError('LOGOUT_IN_OTHER_TAB', 'Logged out in another tab'),
         );
-        machine.logout(message.reason ?? 'logout');
+        const prev = machine.getSnapshot(false);
+        machine.logout(reason);
+        if (prev.status !== 'anonymous' || prev.lastLogoutReason !== reason) {
+          void Promise.resolve(options.onLogout?.(reason)).catch(() => {});
+        }
         break;
       }
       case 'EXPIRED': {
@@ -245,7 +295,7 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
           activeRemoteRefresh = undefined;
 
           if (message.ok && message.session) {
-            const snapshot = machine.setSession(message.session);
+            const snapshot = machine.setSession(normalizeSession(message.session));
             for (const waiter of pending.waiters) {
               clearTimeout(waiter.timer);
               waiter.resolve(snapshot);
@@ -262,7 +312,7 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
             }
           }
         } else if (message.ok && message.session) {
-          machine.setSession(message.session);
+          machine.setSession(normalizeSession(message.session));
         }
         break;
       }
@@ -270,6 +320,57 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
   };
 
   const unsubscribeTransport = transport?.subscribe(handleTabMessage);
+
+  const broadcastActivity = (lastActivityAt: number, force = false): void => {
+    if (!transport || destroyed) {
+      return;
+    }
+    const currentTime = now();
+    if (
+      !force &&
+      activityHeartbeatThrottleMs > 0 &&
+      lastHeartbeatSentAt !== undefined &&
+      currentTime - lastHeartbeatSentAt < activityHeartbeatThrottleMs
+    ) {
+      return;
+    }
+    lastHeartbeatSentAt = currentTime;
+    lastBroadcastedActivityAt = lastActivityAt;
+    transport.send({
+      type: 'ACTIVITY',
+      senderId: tabId,
+      timestamp: currentTime,
+      lastActivityAt,
+    });
+  };
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  if (heartbeatIntervalMs !== undefined && transport) {
+    heartbeatTimer = setInterval(() => {
+      if (destroyed) {
+        return;
+      }
+      const snapshot = machine.getSnapshot(true);
+      if (snapshot.status === 'anonymous' || snapshot.status === 'expired') {
+        return;
+      }
+      if (
+        snapshot.lastActivityAt > lastBroadcastedActivityAt ||
+        lastHeartbeatSentAt === undefined ||
+        now() - lastHeartbeatSentAt >= heartbeatIntervalMs
+      ) {
+        broadcastActivity(snapshot.lastActivityAt, true);
+      }
+    }, heartbeatIntervalMs);
+    if (
+      typeof heartbeatTimer === 'object' &&
+      heartbeatTimer !== null &&
+      'unref' in heartbeatTimer &&
+      typeof (heartbeatTimer as { unref?: () => void }).unref === 'function'
+    ) {
+      (heartbeatTimer as { unref: () => void }).unref();
+    }
+  }
 
   const isRemoteClaimActive = (): boolean => {
     if (!activeRemoteRefresh) {
@@ -333,7 +434,7 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
 
     machine.beginRefresh();
     try {
-      const nextSession = await options.refreshSession();
+      const nextSession = normalizeSession(await options.refreshSession());
       const snapshot = machine.setSession(nextSession);
 
       if (claim && transport) {
@@ -491,6 +592,26 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
     };
   };
 
+  const touch = (): SessionSnapshot<TUser> => {
+    const prev = machine.getSnapshot(false);
+    const next = machine.touch();
+    if (
+      next.status !== 'anonymous' &&
+      next.status !== 'expired' &&
+      next.lastActivityAt > prev.lastActivityAt
+    ) {
+      broadcastActivity(next.lastActivityAt);
+    } else if (prev.status !== 'expired' && next.status === 'expired') {
+      transport?.send({
+        type: 'EXPIRED',
+        senderId: tabId,
+        timestamp: now(),
+        reason: next.reason,
+      });
+    }
+    return next;
+  };
+
   const fetchWithSession = async (
     input: RequestInfo | URL,
     init?: RequestInit,
@@ -520,7 +641,7 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
     }
 
     if (snapshot.status !== 'anonymous' && snapshot.status !== 'expired') {
-      snapshot = machine.touch();
+      snapshot = touch();
     }
 
     const firstInit = await prepareRequestInit(input, init, snapshot);
@@ -552,19 +673,20 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
     getSnapshot: () => machine.getSnapshot(true),
     subscribe: (listener) => machine.subscribe(listener),
     setSession: (session) => {
-      const snapshot = machine.setSession(session);
+      const normalized = normalizeSession(session);
+      const snapshot = machine.setSession(normalized);
       transport?.send({
         type: 'SESSION_UPDATED',
         senderId: tabId,
         timestamp: now(),
-        session,
+        session: normalized,
       });
       return snapshot;
     },
-    touch: () => machine.touch(),
+    touch,
     refresh,
     fetchWithSession,
-    logout: async (reason = 'logout') => {
+    logout: async (reason: LogoutReason = 'user') => {
       clearRemoteRefresh(
         new AuthSessionError('SESSION_LOGGED_OUT', 'Session logged out'),
       );
@@ -582,6 +704,10 @@ export function createAuthSessionShield<TUser = Record<string, unknown>>(
         return;
       }
       destroyed = true;
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
       clearRemoteRefresh(
         new AuthSessionError('SHIELD_DESTROYED', 'Auth session shield destroyed'),
       );

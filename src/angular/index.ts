@@ -9,6 +9,7 @@ import {
 } from '@angular/core';
 import type {
   AuthSessionShield,
+  LogoutReason,
   SessionData,
   SessionSnapshot,
   SessionStatus,
@@ -42,9 +43,10 @@ export interface AuthSessionSignals<TUser = Record<string, unknown>> {
   readonly user: Signal<TUser | undefined>;
   readonly lastActivityAt: Signal<number>;
   readonly reason: Signal<string | undefined>;
+  readonly lastLogoutReason: Signal<LogoutReason | undefined>;
   readonly shield: AuthSessionShield<TUser>;
   refresh: () => Promise<SessionSnapshot<TUser>>;
-  logout: (reason?: string) => Promise<void>;
+  logout: (reason?: LogoutReason) => Promise<void>;
   touch: () => SessionSnapshot<TUser>;
   setSession: (session: SessionData<TUser>) => SessionSnapshot<TUser>;
   fetchWithSession: (
@@ -81,6 +83,7 @@ export function createAuthSessionSignals<TUser = Record<string, unknown>>(
     user: computed(() => snapshotSignal().user),
     lastActivityAt: computed(() => snapshotSignal().lastActivityAt),
     reason: computed(() => snapshotSignal().reason),
+    lastLogoutReason: computed(() => snapshotSignal().lastLogoutReason),
     shield,
     refresh: shield.refresh,
     logout: shield.logout,

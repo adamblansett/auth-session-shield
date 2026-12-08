@@ -59,7 +59,9 @@ if (!audit.ok) {
 export const shield = createAuthSessionShield<{ id: string; email: string }>({
   expirySkewMs: 30_000,
   idleTimeoutMs: 15 * 60_000,
+  autoExtractJwtExpiry: true,
   tabSync: true,
+  activityHeartbeatThrottleMs: 5_000,
   csrfToken: () => document.cookie.match(/XSRF-TOKEN=([^;]+)/)?.[1],
   refreshSession: async () => {
     const res = await fetch('https://api.example.com/auth/refresh', {
@@ -76,6 +78,39 @@ export const shield = createAuthSessionShield<{ id: string; email: string }>({
 // 3. Make authenticated requests — concurrent 401s share ONE refresh
 const profileRes = await shield.fetchWithSession('https://api.example.com/me');
 ```
+
+---
+
+## Safe JWT Parsing & Auto-Expiry
+
+Inspect JWT claims safely in both browser and Node runtimes without throwing on malformed tokens:
+
+```ts
+import {
+  decodeJwtClaims,
+  getJwtExpiresAtMs,
+  isJwtExpired,
+} from '@adamblansett/auth-session-shield';
+
+const claims = decodeJwtClaims(accessToken); // Record<string, unknown> | null
+const expiresAtMs = getJwtExpiresAtMs(accessToken); // number (ms) | null
+const expired = isJwtExpired(accessToken, 30_000); // true if expired within 30s skew or malformed
+```
+
+When `autoExtractJwtExpiry: true` is passed to `createAuthSessionShield`, `initialSession`, `setSession({ accessToken })`, and `refreshSession()` results automatically derive `expiresAt` from the JWT's `exp` claim whenever `expiresAt` is omitted.
+
+> **Security note:** Client-side JWT parsing does not verify cryptographic signatures. Always verify tokens on the server.
+
+---
+
+## Cross-Tab Activity Heartbeat & Structured Logout
+
+When `tabSync` is enabled:
+
+- Calling `shield.touch()` or `shield.fetchWithSession(...)` broadcasts an `ACTIVITY` heartbeat across tabs (optionally throttled via `activityHeartbeatThrottleMs`, with optional periodic `heartbeatIntervalMs`), keeping peer tabs' `lastActivityAt` synchronized so active users are not prematurely timed out in background tabs.
+- Calling `shield.logout(reason)` with a structured reason (`'user' | 'idle' | 'revoked' | 'expired'`, defaulting to `'user'`) propagates the logout across tabs, invokes peer `onLogout(reason)` callbacks, and exposes `lastLogoutReason` on `SessionSnapshot`.
+
+See [`examples/session-shield.ts`](./examples/session-shield.ts) for a complete runnable walkthrough.
 
 ---
 
@@ -169,8 +204,9 @@ export class UserStatusComponent {
 
 | Export | Description |
 | --- | --- |
-| `createSessionStateMachine` / `SessionStateMachine` | Pure state machine tracking `anonymous`, `authenticated`, `expiring`, `refreshing`, and `expired` states, expiry skew, and idle timeouts. |
-| `createAuthSessionShield` | Orchestrates state transitions, single-flight in-tab & cross-tab refresh leadership, `fetchWithSession` (Authorization + CSRF + single 401 retry), `touch()`, and `logout()`. |
+| `createSessionStateMachine` / `SessionStateMachine` | Pure state machine tracking `anonymous`, `authenticated`, `expiring`, `refreshing`, and `expired` states, expiry skew, idle timeouts, `syncActivity`, and `lastLogoutReason`. |
+| `createAuthSessionShield` | Orchestrates state transitions, `autoExtractJwtExpiry`, single-flight in-tab & cross-tab refresh leadership, `fetchWithSession` (Authorization + CSRF + single 401 retry), cross-tab `touch()` heartbeat, and structured `logout(reason)`. |
+| `decodeJwtClaims` / `getJwtExpiresAtMs` / `isJwtExpired` | Safe client-side base64url JWT payload and `exp` parser for Node & browsers (never throws on malformed tokens). |
 | `MemoryTabSyncBus` / `BroadcastChannelTabSync` | Deterministic in-memory bus for multi-tab tests and browser-safe `BroadcastChannel` transport with SSR fallback. |
 | `auditClientAuthSurface` | Audits token storage, CSRF protection, cookie `Secure`/`SameSite`/`HttpOnly` attributes, production HTTPS endpoints, and token TTLs. |
 

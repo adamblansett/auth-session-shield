@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type {
   AuthSessionShield,
+  LogoutReason,
   SessionData,
   SessionSnapshot,
   SessionStatus,
@@ -42,9 +43,10 @@ export interface UseAuthSessionResult<TUser = Record<string, unknown>> {
   readonly user?: TUser;
   readonly lastActivityAt: number;
   readonly reason?: string;
+  readonly lastLogoutReason?: LogoutReason;
   readonly shield: AuthSessionShield<TUser>;
   refresh: () => Promise<SessionSnapshot<TUser>>;
-  logout: (reason?: string) => Promise<void>;
+  logout: (reason?: LogoutReason) => Promise<void>;
   touch: () => SessionSnapshot<TUser>;
   setSession: (session: SessionData<TUser>) => SessionSnapshot<TUser>;
   fetchWithSession: (
@@ -81,6 +83,7 @@ export function useAuthSession<
       user: snapshot.user,
       lastActivityAt: snapshot.lastActivityAt,
       reason: snapshot.reason,
+      lastLogoutReason: snapshot.lastLogoutReason,
       shield,
       refresh: shield.refresh,
       logout: shield.logout,

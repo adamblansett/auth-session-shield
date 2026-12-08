@@ -1,4 +1,4 @@
-import type { SessionData } from './state-machine.js';
+import type { LogoutReason, SessionData } from './state-machine.js';
 
 export type TabSyncMessage<TUser = Record<string, unknown>> =
   | {
@@ -11,13 +11,19 @@ export type TabSyncMessage<TUser = Record<string, unknown>> =
       type: 'LOGOUT';
       senderId: string;
       timestamp: number;
-      reason?: string;
+      reason?: LogoutReason;
     }
   | {
       type: 'EXPIRED';
       senderId: string;
       timestamp: number;
       reason?: string;
+    }
+  | {
+      type: 'ACTIVITY';
+      senderId: string;
+      timestamp: number;
+      lastActivityAt: number;
     }
   | {
       type: 'REFRESH_CLAIM';
