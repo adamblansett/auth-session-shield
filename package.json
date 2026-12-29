@@ -1,6 +1,6 @@
 {
   "name": "@adamblansett/auth-session-shield",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency client auth session state machine, single-flight & cross-tab refresh deduplication, 401 fetch wrapper, security surface audit, and React, Vue 3, and Angular adapters.",
   "type": "module",
   "license": "MIT",
