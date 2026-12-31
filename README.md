@@ -2,6 +2,9 @@
 
 Zero-dependency client-side authentication session shield: deterministic session state machine, single-flight in-tab & cross-tab refresh deduplication, automatic `Authorization` + CSRF header attachment with 401 retry-once recovery, client auth surface security auditing, and first-class adapters for **React**, **Vue 3**, and **Angular**.
 
+> **Important Auth Session Disclaimer (No Security Warranty):**
+> `auth-session-shield` is an open-source client authentication session library provided **"as is"**, without warranty of any kind, under the MIT License. It **does not guarantee protection against all authentication or session vulnerabilities** or regulatory compliance; independently review token storage, refresh flows, and server-side controls in staging before production deployment.
+
 ## Why `@adamblansett/auth-session-shield`?
 
 Client apps routinely suffer from subtle session bugs and security regressions:
