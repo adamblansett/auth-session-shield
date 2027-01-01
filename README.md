@@ -4,6 +4,8 @@ Zero-dependency client-side authentication session shield: deterministic session
 
 > **Important Auth Session Disclaimer (No Security Warranty):**
 > `auth-session-shield` is an open-source client authentication session library provided **"as is"**, without warranty of any kind, under the MIT License. It **does not guarantee protection against all authentication or session vulnerabilities** or regulatory compliance; independently review token storage, refresh flows, and server-side controls in staging before production deployment.
+> **AI & Automated Output Notice:** AI models and automated tools can make mistakes—outputs may be inaccurate, incomplete, outdated, or hallucinated and do not constitute financial, investment, accounting, tax, legal, or other professional advice. Always verify results independently with a qualified professional before acting or relying on them.
+> **No Liability (Use at Your Own Risk):** Neither the author nor any contributors shall be held liable for any direct, indirect, incidental, consequential, financial, or other damages, losses, penalties, or decisions arising from the use of or reliance on this software or its outputs.
 
 ## Why `@adamblansett/auth-session-shield`?
 
